@@ -179,6 +179,7 @@ class SummoningCircle:
 
 
     def submit(self, installer: Installer):
+        # TODO: Assert that either summon or install is implemented.
         if installer in self._installers \
         or self._aborted:
             return
@@ -402,7 +403,7 @@ class SummoningCircle:
         from rich.progress_bar import ProgressBar
         from rich.live import Live
 
-        from pulsar.__main__ import stderr
+        from pulsar.__main__ import stderr_console
 
         self._progress_bars = dict()
         self._status_messages = dict()
@@ -429,7 +430,7 @@ class SummoningCircle:
 
             table.add_row(title, bar, status)
 
-        return Live(table, refresh_per_second=update_freq_hz, console=stderr)
+        return Live(table, refresh_per_second=update_freq_hz, console=stderr_console)
 
 
     def _update_rich_table(self):
@@ -474,239 +475,3 @@ class SummoningCircle:
                     progress_bar.pulse = False
     
                     status_msg.plain = "FAILED"
-
-
-
-
-
-
-## Testing
-
-import random
-
-
-# 1. Quick ritual: completes almost immediately.
-quick = Installer("quick")
-
-@quick.summon_ritual.bind
-def quick_summon(goblin: SummonerGoblin):
-    goblin.report_status("Performing quick operation")
-    time.sleep(0.2)
-    goblin.report_progress(1.0)
-    goblin.report_status("Quick operation completed")
-
-@quick.install_ritual.bind
-def quick_install(goblin: SummonerGoblin):
-    goblin.report_status("Performing quick operation")
-    time.sleep(0.2)
-    goblin.report_progress(1.0)
-    goblin.report_status("Quick operation completed")
-
-@quick.abort_ritual.bind
-def quick_abort():
-    print("Quick _aborted.")
-
-
-# 2. Slow ritual: tests long-running workers.
-slow = Installer("Slow")
-
-@slow.summon_ritual.bind
-def slow_summon(goblin: SummonerGoblin):
-    for i in range(1, 21):
-        time.sleep(0.5)
-        goblin.report_progress(i / 20)
-        goblin.report_status(f"Long operation: {i}/20")
-
-@slow.install_ritual.bind
-def slow_install(goblin: SummonerGoblin):
-    for i in range(1, 21):
-        time.sleep(0.5)
-        goblin.report_progress(i / 20)
-        goblin.report_status(f"Long operation: {i}/20")
-
-@slow.abort_ritual.bind
-def slow_abort():
-    print("Slow _aborted.")
-
-
-# 3. Random duration: tests unpredictable completion order.
-random_duration = Installer("Random")
-
-@random_duration.summon_ritual.bind
-def random_duration_summon(goblin: SummonerGoblin):
-    duration = random.uniform(1, 5)
-    goblin.report_status(f"Working for {duration:.2f} seconds")
-    time.sleep(duration)
-    goblin.report_progress(1.0)
-
-@random_duration.install_ritual.bind
-def random_duration_install(goblin: SummonerGoblin):
-    duration = random.uniform(1, 5)
-    goblin.report_status(f"Working for {duration:.2f} seconds")
-    time.sleep(duration)
-    goblin.report_progress(1.0)
-
-@random_duration.abort_ritual.bind
-def random_duration_abort():
-    print("Random duration _aborted.")
-
-
-# 4. No progress: tests workers that never report progress.
-silent = Installer("Silent")
-
-@silent.summon_ritual.bind
-def silent_summon(goblin: SummonerGoblin):
-    goblin.report_status("Working silently")
-    time.sleep(3)
-
-@silent.abort_ritual.bind
-def silent_abort():
-    print("Silent _aborted.")
-
-
-# 5. Status spam: tests frequent IPC messages.
-status_spam = Installer("Status")
-
-@status_spam.summon_ritual.bind
-def status_spam_summon(goblin: SummonerGoblin):
-    for i in range(500):
-        goblin.report_status(f"Status update {i + 1}/500")
-
-@status_spam.install_ritual.bind
-def status_spam_install(goblin: SummonerGoblin):
-    for i in range(500):
-        goblin.report_status(f"Status update {i + 1}/500")
-
-@status_spam.abort_ritual.bind
-def status_spam_abort():
-    print("Status spam _aborted.")
-
-
-# 6. Progress spam: tests frequent progress messages.
-progress_spam = Installer("Progress")
-
-@progress_spam.install_ritual.bind
-def progress_spam_install(goblin: SummonerGoblin):
-    for i in range(1001):
-        goblin.report_progress(i / 1000)
-
-@progress_spam.abort_ritual.bind
-def progress_spam_abort():
-    print("Progress Spam _aborted.")
-
-
-# 7. Exception immediately: tests worker exception handling.
-instant_failure = Installer("Instant Failure")
-
-@instant_failure.summon_ritual.bind
-def instant_failure_ritual(goblin: SummonerGoblin):
-    # raise RuntimeError("Intentional immediate failure")
-    pass
-
-
-# 8. Exception halfway through: tests partial progress before failure.
-midway_failure = Installer(
-    "Midway Failure",
-    build_dependencies=set([slow])
-)
-
-@midway_failure.install_ritual.bind
-def midway_failure_install(goblin: SummonerGoblin):
-    for i in range(1, 6):
-        time.sleep(0.5)
-        goblin.report_progress(i / 10)
-        goblin.report_status(f"Preparing failure: {i}/10")
-
-    raise ValueError("Intentional halfway failure")
-
-
-# 9. CPU workload: tests CPU-bound workers.
-cpu_bound = Installer("CPU")
-
-@cpu_bound.summon_ritual.bind
-def cpu_bound_ritual(goblin: SummonerGoblin):
-    goblin.report_status("Performing CPU-intensive calculations")
-
-    result = 0
-
-    for i in range(1, 5_000_001):
-        result += i * i
-
-        if i % 1_000_000 == 0:
-            goblin.report_progress(i / 5_000_000)
-
-    goblin.report_status(f"Calculation completed: {result}")
-
-
-# 10. Memory allocation: tests memory-intensive workers.
-memory_bound = Installer("Memory")
-
-@memory_bound.summon_ritual.bind
-def memory_bound_ritual(goblin: SummonerGoblin):
-    goblin.report_status("Allocating memory")
-
-    data = []
-
-    for i in range(1, 11):
-        data.append(bytearray(10 * 1024 * 1024))
-        goblin.report_progress(i / 10)
-        goblin.report_status(f"Allocated {i * 10} MB")
-        time.sleep(0.2)
-
-    goblin.report_status("Memory allocation completed")
-
-
-# 11. Deterministic failure after delay.
-delayed_failure = Installer("Delayed Failure")
-
-@delayed_failure.summon_ritual.bind
-def delayed_failure_ritual(goblin: SummonerGoblin):
-    goblin.report_status("Starting delayed operation")
-    time.sleep(5)
-    # raise RuntimeError("Delayed failure triggered")
-
-
-# 12. Random intermittent failures.
-unstable = Installer("Unstable")
-
-@unstable.summon_ritual.bind
-def unstable_ritual(goblin: SummonerGoblin):
-    for i in range(1, 11):
-        time.sleep(0.4)
-        goblin.report_progress(i / 10)
-        goblin.report_status(f"Unstable operation: {i}/10")
-
-        # if random.random() < 0.2:
-        #     raise RuntimeError(f"Random failure at step {i}")
-
-    goblin.report_status("Unstable operation completed")
-
-
-if __name__ == '__main__':
-    multiprocessing.freeze_support()
-
-    circle = SummoningCircle(max_workers=20)
-
-    test_installers = [
-        quick,
-        slow,
-        random_duration,
-        silent,
-        status_spam,
-        progress_spam,
-        instant_failure,
-        midway_failure,
-        cpu_bound,
-        memory_bound,
-        delayed_failure,
-        unstable,
-    ]
-
-    for installer in test_installers:
-        circle.submit(installer)
-
-    circle.run()
-
-    print("\nTest finished.\n")
-
-
