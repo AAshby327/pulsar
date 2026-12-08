@@ -1,19 +1,19 @@
 import time
 
-from pulsar.__main__ import PLATFORM, CACHE_DIR, BIN_DIR
+from pulsar import env
 from pulsar.library import SpellBook
 from pulsar.summoning_circle import Installer, SummonerGoblin
 from pulsar.downloader import Downloader
 from pulsar.extractor import Extractor
 
 VERSION_STR = 'v0.6.0'
-DOWNLOAD_FILE = {
+DOWNLOAD_FILE: dict[env.PLATFORM_TYPE, str] = {
     'linux-x86_64': 'ratty-x86_64-unknown-linux-gnu.tar.xz',
     'linux-arm_64': 'ratty-aarch64-unknown-linux-gnu.tar.xz',
     'win-x86_64': 'ratty-x86_64-pc-windows-msvc.zip',
 }
 
-RATTY_CACHE = CACHE_DIR / 'ratty'
+RATTY_CACHE = env.CACHE_DIR / 'ratty'
 
 spellbook = SpellBook(
     name=__name__,
@@ -25,7 +25,7 @@ spellbook.installer = Installer(__name__)
 @spellbook.installer.summon_ritual.bind
 def download_files(goblin: SummonerGoblin):
 
-    file = DOWNLOAD_FILE[PLATFORM]
+    file = DOWNLOAD_FILE[env.PLATFORM]
     url = f'https://github.com/orhun/ratty/releases/download/{VERSION_STR}/{file}'
 
     downloader = Downloader(
@@ -52,8 +52,8 @@ def download_files(goblin: SummonerGoblin):
 def extract_exe(goblin: SummonerGoblin):
 
     extractor = Extractor(
-        archive_path=RATTY_CACHE/DOWNLOAD_FILE[PLATFORM],
-        extract_path=BIN_DIR/'ratty',
+        archive_path=RATTY_CACHE/DOWNLOAD_FILE[env.PLATFORM],
+        extract_path=env.BIN_DIR/'ratty',
     )
 
     extractor.start()

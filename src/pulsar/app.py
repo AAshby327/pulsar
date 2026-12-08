@@ -1,15 +1,13 @@
-import os
-import typing
 import pathlib
+import multiprocessing
 
 import typer
 import typer.core
-import typer.rich_utils
-from rich.console import Console
-from rich.style import Style
 
+from pulsar import env
+from pulsar.console import stdout_console, stderr_console
 from pulsar.library import SpellBook
-from pulsar import theme
+
 
 ASCII_ART = \
 r'''
@@ -22,27 +20,6 @@ r'''
 ###         ########  ########## ########  ###     ### ###    ###
 '''
 
-SUPPORTED_PLATFORMS = ('win-x86_64', 'linux-x86_64', 'linux-arm_64')
-
-PLATFORM: typing.Literal['win-x86_64', 'linux-x86_64', 'linux-arm_64'] \
-                = os.environ['PLATFORM']
-ROOT_DIR =      pathlib.Path(os.environ['PULSAR_ROOT'])
-CONFIG_DIR =    pathlib.Path(os.environ['PULSAR_CONFIG_DIR'])
-SRC_DIR =       pathlib.Path(os.environ['PULSAR_SRC_DIR'])
-BIN_DIR =       pathlib.Path(os.environ['PULSAR_BIN_DIR'])
-DATA_DIR =      pathlib.Path(os.environ['PULSAR_DATA_DIR'])
-CACHE_DIR =     pathlib.Path(os.environ['PULSAR_CACHE_DIR'])
-STATE_DIR =     pathlib.Path(os.environ['PULSAR_STATE_DIR'])
-VENV_DIR =      pathlib.Path(os.environ['PULSAR_VENV_DIR'])
-
-LIBRARY_PATH = SRC_DIR / 'pulsar/library'
-
-stdout_console = Console(theme=theme.tokyo_night)
-stderr_console = Console(stderr=True, theme=theme.tokyo_night)
-
-# Force typer to use pulsar consoles
-typer.rich_utils._get_rich_console = lambda stderr=False: \
-    stderr_console if stderr else stdout_console
 
 class Codex(typer.core.TyperGroup):
 
@@ -52,7 +29,7 @@ class Codex(typer.core.TyperGroup):
         self.book_shelf = dict[str, str]()
 
         # Add lazy commands for all spell books
-        for spell_book_dir in LIBRARY_PATH.iterdir():
+        for spell_book_dir in env.LIBRARY_PATH.iterdir():
 
             book_title = spell_book_dir.stem
 
@@ -86,7 +63,7 @@ class Codex(typer.core.TyperGroup):
     ):
         if ctx.invoked_subcommand is None:
             if display_banner:
-                stderr_console.print(ASCII_ART, style=Style(color=theme.BLUE, bold=True), markup=False, highlight=False)
+                stderr_console.print(ASCII_ART, style='bold blue', markup=False, highlight=False)
                 stderr_console.print(
                     "By Andrew Ashby\n",
                     style='dim'
@@ -109,6 +86,7 @@ app = typer.Typer(
     invoke_without_command=True,
     result_callback=Codex.process_result,
     pretty_exceptions_show_locals=True,
+    add_completion=False,
 )
 
 @app.command()
@@ -119,7 +97,7 @@ def version() -> str:
 
     import tomllib
 
-    pyproject_path = ROOT_DIR / 'pyproject.toml'
+    pyproject_path = env.ROOT_DIR / 'pyproject.toml'
     assert pyproject_path.exists()
 
     with open(pyproject_path, 'rb') as f:
@@ -127,6 +105,34 @@ def version() -> str:
 
     version_str = data.get('project', {}).get('version', 'unknown')
     return f'pulsar {version_str}'
+
+
+@app.command()
+def install(
+    spell_books: list[str] = typer.Argument(help="Names of spell books to install."),
+    workers: int = typer.Option(default=multiprocessing.cpu_count(), help="Number of workers to assign."),
+):
+    """
+    Install spell book packages
+    """
+    from pulsar.library import SpellBook
+    from pulsar.summoning_circle import SummoningCircle
+
+    circle = SummoningCircle(workers)
+
+    for spell_book in spell_books:
+        if spell_book not in SpellBook.registry:
+            raise KeyError(f"'{spell_book}' not in library")
+
+        spell_book = SpellBook.registry[spell_book]
+
+        if spell_book.installer is None:
+            continue
+
+        circle.submit(spell_book.installer)
+
+    circle.run()
+
 
 @app.command(
     context_settings={
@@ -162,24 +168,24 @@ def clean(
     items_to_remove = set[pathlib.Path]()
 
     if cache or all:
-        for item in CACHE_DIR.iterdir():
+        for item in env.CACHE_DIR.iterdir():
             items_to_remove.add(item)
-        for pycache_dir in SRC_DIR.rglob('__pycache__'):
+        for pycache_dir in env.SRC_DIR.rglob('__pycache__'):
             items_to_remove.add(pycache_dir)
 
     if state or all:
-        for item in STATE_DIR.iterdir():
+        for item in env.STATE_DIR.iterdir():
             items_to_remove.add(item)
 
     if bin or all:
-        for item in BIN_DIR.iterdir():
+        for item in env.BIN_DIR.iterdir():
             items_to_remove.add(item)
 
-    if venv or all and VENV_DIR.exists():
-        items_to_remove.add(VENV_DIR)
+    if venv or all and env.VENV_DIR.exists():
+        items_to_remove.add(env.VENV_DIR)
 
     if data or all:
-        for item in DATA_DIR.iterdir():
+        for item in env.DATA_DIR.iterdir():
             items_to_remove.add(item)
 
     if len(items_to_remove) == 0:

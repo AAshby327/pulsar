@@ -403,7 +403,7 @@ class SummoningCircle:
         from rich.progress_bar import ProgressBar
         from rich.live import Live
 
-        from pulsar.__main__ import stderr_console
+        from pulsar.app import stderr_console
 
         self._progress_bars = dict()
         self._status_messages = dict()

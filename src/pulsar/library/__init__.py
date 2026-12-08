@@ -1,16 +1,19 @@
 import sys
+import typing
 
 import typer
 
-from pulsar.summoning_circle import Installer
+if typing.TYPE_CHECKING:
+    from pulsar.summoning_circle import Installer
 
 class SpellBook:
-
-    registry = dict[str, 'SpellBook']()
 
     name: str
     app: typer.Typer
     installer: Installer | None
+
+
+    registry = dict[str, 'SpellBook']()
 
     def __init__(
             self, 

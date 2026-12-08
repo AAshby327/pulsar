@@ -1,5 +1,5 @@
 
 def main():
-    from pulsar import __main__
+    from pulsar import app
 
-    __main__.app()
+    app.app()
