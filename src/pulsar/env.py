@@ -16,3 +16,5 @@ STATE_DIR =     pathlib.Path(os.environ['PULSAR_STATE_DIR'])
 VENV_DIR =      pathlib.Path(os.environ['PULSAR_VENV_DIR'])
 
 LIBRARY_PATH = SRC_DIR / 'pulsar/library'
+
+UV_EXECUTABLE = BIN_DIR / ('uv.exe' if PLATFORM == 'win-x86_64' else 'uv')

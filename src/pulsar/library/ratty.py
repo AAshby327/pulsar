@@ -1,76 +1,45 @@
-import time
-
 from pulsar import env
-from pulsar.library import SpellBook
-from pulsar.summoning_circle import Installer, SummonerGoblin
-from pulsar.downloader import Downloader
-from pulsar.extractor import Extractor
+from pulsar import summoning_circle
+from pulsar.spell_book_class import SpellBook
 
-VERSION_STR = 'v0.6.0'
-DOWNLOAD_FILE: dict[env.PLATFORM_TYPE, str] = {
-    'linux-x86_64': 'ratty-x86_64-unknown-linux-gnu.tar.xz',
-    'linux-arm_64': 'ratty-aarch64-unknown-linux-gnu.tar.xz',
-    'win-x86_64': 'ratty-x86_64-pc-windows-msvc.zip',
+VERSION = 'v0.6.0'
+CHECKSUMS: dict[env.PLATFORM_TYPE, str] = {
+    'win-x86_64': 'd881d8dcbf8a758ba85f38bc600c7b3911d491e69d4b3e49843ed1536aeb45ed',
+    'linux-x86_64': '28fd58ff7f98f7509d77307ed12633d748feca8fe14dca15a3644eb9f23eeacd',
+    'linux-arm_64': '5a0b09466ed444f32328cc4478b7078c31283878e958193c5a5aafdb1d6e0ef1',
 }
+RATTY_CACHE = env.CACHE_DIR / 'ratty/'
 
-RATTY_CACHE = env.CACHE_DIR / 'ratty'
+from pulsar.library import xonsh
 
-spellbook = SpellBook(
-    name=__name__,
-    invoke_without_command=True,
-)
+spell_book = SpellBook('ratty', set([xonsh.spell_book]))
 
-spellbook.installer = Installer(__name__)
+@spell_book.installer.bind
+def install():
 
-@spellbook.installer.summon_ritual.bind
-def download_files(goblin: SummonerGoblin):
+    file_name = {
+        'win-x86_64': 'ratty-x86_64-pc-windows-msvc.zip',
+        'linux-x86_64': 'ratty-x86_64-unknown-linux-gnu.tar.xz',
+        'linux-arm_64': 'ratty-aarch64-unknown-linux-gnu.tar.xz',
+    }[env.PLATFORM]
 
-    file = DOWNLOAD_FILE[env.PLATFORM]
-    url = f'https://github.com/orhun/ratty/releases/download/{VERSION_STR}/{file}'
+    url = f'https://github.com/orhun/ratty/releases/download/{VERSION}/{file_name}'
 
-    downloader = Downloader(
-        url=url,
-        file_path=RATTY_CACHE/file,
-    )
+    archive_path = RATTY_CACHE / file_name
 
-    downloader.start()
-    while not downloader.is_finished():
-        size = downloader.get_file_size()
-        if size > 0:
-            prog = downloader.get_progress() / size
-        else: prog = None
-        goblin.report_progress(
-            prog
-        )
-        goblin.report_status(f"{downloader.get_speed()/1000} kB/s")
-        time.sleep(0.1)
+    summoning_circle.download_file(
+        url, archive_path, CHECKSUMS[env.PLATFORM],
+    ).result()
 
-    downloader.shutdown()
+    exe_file_name = 'ratty.exe' if env.PLATFORM == 'win-x86_64' else 'ratty'
 
+    summoning_circle.extract_file(
+        archive_path, 
+        exe_file_name,
+        env.BIN_DIR / exe_file_name,
+    ).result()
 
-@spellbook.installer.install_ritual.bind
-def extract_exe(goblin: SummonerGoblin):
-
-    extractor = Extractor(
-        archive_path=RATTY_CACHE/DOWNLOAD_FILE[env.PLATFORM],
-        extract_path=env.BIN_DIR/'ratty',
-    )
-
-    extractor.start()
-    while not extractor.is_finished():
-        size = extractor.get_file_size()
-        if size > 0:
-            prog = extractor.get_progress() / size
-        else:
-            prog = None
-
-        goblin.report_progress(prog)
-        goblin.report_status(f"{extractor.get_speed()/1000} kB/s")
-        time.sleep(0.1)
-
-    extractor.shutdown()
-
-@spellbook.app.command()
-def version():
-    return "Ratty version 123"
-
+@spell_book.is_installed.bind
+def is_installed():
+    exe_file_name = 'ratty.exe' if env.PLATFORM == 'win-x86_64' else 'ratty'
+    return (env.BIN_DIR / exe_file_name).exists()

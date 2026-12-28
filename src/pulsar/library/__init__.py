@@ -1,49 +1,21 @@
-import sys
 import typing
 
-import typer
-
 if typing.TYPE_CHECKING:
-    from pulsar.summoning_circle import Installer
+    from pulsar.spell_book_class import SpellBook
 
-class SpellBook:
+book_shelf: dict[str, SpellBook] = dict()
 
-    name: str
-    app: typer.Typer
-    installer: Installer | None
+def import_all():
 
+    import pathlib
+    import importlib
 
-    registry = dict[str, 'SpellBook']()
+    lib_path = pathlib.Path(__file__).parent
 
-    def __init__(
-            self, 
-            name: str,
-            help_text: str | None = None,
+    for item in lib_path.iterdir():
 
-            invoke_without_command: bool = False,
-            no_args_is_help: bool = False,
-        ):
+        if item.is_file() and item.suffix == '.py':
+            importlib.import_module(f'pulsar.library.{item.stem}')
 
-        self.name = name
-        self.app = typer.Typer(
-            name=name,
-            rich_markup_mode='rich',
-        )
-
-        assert name not in SpellBook.registry
-        SpellBook.registry[name] = self
-
-        if name in sys.modules:
-            module = sys.modules[name]
-            help_text = module.__doc__
-
-        self.name = name
-        self.app = typer.Typer(
-            name=name,
-            help=help_text,
-            rich_markup_mode='rich',
-            invoke_without_command=invoke_without_command,
-            no_args_is_help=no_args_is_help,
-        )
-
-        self.installer = None
+        if item.is_dir() and (item/'__init__.py').exists():
+            importlib.import_module(f'pulsar.library.{item.name}')

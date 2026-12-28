@@ -57,32 +57,16 @@ if (-not (Test-Path $UV_EXE_PATH)) {
 # UV wrapper function
 function __psr_uv_wrapper {
     if (Test-Path $UV_EXE_PATH) {
-        $env:UV_PROJECT_ENVIRONMENT = $env:PULSAR_VENV_DIR
-        $env:VIRTUAL_ENV = $env:PULSAR_VENV_DIR
-        $env:UV_WORKING_DIR = $env:PULSAR_SRC_DIR
-        & $UV_EXE_PATH @args
+        & $UV_EXE_PATH "--project" $env:PULSAR_ROOT @args
     } else {
         Write-Error "uv is not installed."
     }
 }
 
-Write-Host "Syncing virtual environment"
-__psr_uv_wrapper sync
-
-# Pulsar function
-function pulsar {
-    if ($args.Count -gt 0 -and $args[0] -eq "uv") {
-        if ($args.Count -gt 1) {
-            $remainingArgs = $args[1..($args.Count-1)]
-            __psr_uv_wrapper @remainingArgs
-        } else {
-            __psr_uv_wrapper
-        }
-    } else {
-        __psr_uv_wrapper run pulsar @args
-    }
+__psr_uv_wrapper sync --check --inexact --quiet *> $null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Syncing virtual environment"
+    __psr_uv_wrapper sync --inexact
 }
 
-# Alias
-Set-Alias -Name psr -Value pulsar
-
+__psr_uv_wrapper run -m xonsh

@@ -1,4 +1,3 @@
-
 # Detect operating system
 OS=$(uname -s)
 
@@ -60,25 +59,15 @@ fi
 
 __psr_uv_wrapper() {
     if [[ -f "${PULSAR_BIN_DIR}/uv" ]]; then
-        env UV_PROJECT_ENVIRONMENT="$PULSAR_VENV_DIR" \
-            VIRTUAL_ENV="$PULSAR_VENV_DIR" \
-            UV_WORKING_DIR="$PULSAR_SRC_DIR" \
-            "${PULSAR_BIN_DIR}/uv" "$@"
+        "${PULSAR_BIN_DIR}/uv" --project "${PULSAR_ROOT}" "$@"
     else
         echo "uv is not installed."
     fi
 }
 
-echo "Syncing virtual environment"
-__psr_uv_wrapper sync
+if ! __psr_uv_wrapper sync --check --inexact --quiet >/dev/null 2>&1; then
+    echo "Syncing virtual environment"
+    __psr_uv_wrapper sync --inexact
+fi
 
-pulsar() {
-    if [[ "$1" == "uv" ]]; then
-        shift
-        __psr_uv_wrapper "$@"
-    else
-        __psr_uv_wrapper run pulsar "$@"
-    fi
-}
-
-alias psr=pulsar
+__psr_uv_wrapper run -m xonsh

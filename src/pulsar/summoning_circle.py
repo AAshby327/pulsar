@@ -1,477 +1,262 @@
 import typing
-import enum
-import signal
 import time
-import traceback
-import dataclasses
+import pathlib
+import hashlib
+import tarfile
+import zipfile
 import multiprocessing
+from concurrent.futures import (
+    ThreadPoolExecutor,
+    ProcessPoolExecutor,
+    as_completed,
+    Future
+)
 
-if typing.TYPE_CHECKING:
-    from multiprocessing.context import SpawnProcess, SpawnContext
-    from multiprocessing.connection import PipeConnection
+import requests
 
-    from rich.text import Text
-    from rich.progress_bar import ProgressBar
-
-    DECORATOR_INPUT = typing.TypeVar('DECORATOR_INPUT', bound=typing.Callable)
-
-
-__all__ = [
-    'Ritual',
-    'Installer',
-    'SummonerGoblin',
-    'SummoningCircle',
-]
+from pulsar.spell_book_class import SpellBook
 
 
-class _RITUAL_STATE(enum.Enum):
-    PENDING = enum.auto()
-    RUNNING = enum.auto()
-    COMPLETED = enum.auto()
-    FAILED = enum.auto()
+DOWNLOAD_CHUNK_SIZE = 256 * 1024 # 256 KiB
+EXTRACTION_CHUNCK_SIZE = 256 * 1024 # 256 KiB
+
+UPDATE_INTERVAL_SEC = 0.2
 
 
-@dataclasses.dataclass
-class Ritual[**P]:
-    callback: typing.Callable[P, None] | None = None
+to_be_installed = set[SpellBook]()
 
-    progress: float | None = None
-    status: str = ''
-    error: str | None = None
-    traceback: str | None = None
+install_pool: ThreadPoolExecutor = None
+install_futures = dict[Future, SpellBook]()
 
-    _state: _RITUAL_STATE = _RITUAL_STATE.PENDING
+download_pool: ThreadPoolExecutor = None
+download_futures = set[Future]()
 
-    def __hash__(self):
-        return id(self)
-
-    def bind(self, callback: DECORATOR_INPUT) -> DECORATOR_INPUT:
-        self.callback = callback
-        return callback
+extraction_pool: ProcessPoolExecutor = None
+extraction_futures = set[Future]()
 
 
-class Installer:
-    name: str
-    build_dependencies: set[Installer]
+def install(
+        spell_books: typing.Iterable[SpellBook],
+        exclude: typing.Iterable[SpellBook] | None = None,
+        reinstall: bool = False,
+        refresh_cache: bool = False,
+        workers: int = multiprocessing.cpu_count(),
+        connections: int = 64,
+        quiet: bool = False,
+):
+    global to_be_installed
+    global install_pool
+    global install_futures
+    global download_pool
+    global download_futures
+    global extraction_pool
+    global extraction_futures
+    
+    to_be_installed = set(spell_books)
 
-    summon_ritual: Ritual[[SummonerGoblin]]
-    install_ritual: Ritual[[SummonerGoblin]]
-    abort_ritual: Ritual[[]]
+    for sb in spell_books:
+        to_be_installed.update(sb.dependencies)
 
-    def __init__(
-        self,
-        name: str,
-        build_dependencies: set[Installer] = None,
-    ):
-        self.name = name
-        self.build_dependencies = build_dependencies \
-            if build_dependencies is not None else set()
+    for sb in list(to_be_installed):
+        if sb.is_installed() \
+        or not sb.installer.is_bound():
+            to_be_installed.remove(sb)
 
-        self.summon_ritual = Ritual()
-        self.install_ritual = Ritual()
-        self.abort_ritual = Ritual()
+    install_pool = ThreadPoolExecutor()
+    download_pool = ThreadPoolExecutor(max_workers=connections)
+    extraction_pool = ProcessPoolExecutor(max_workers=workers)
+
+    install_futures = {
+        install_pool.submit(sb.installer): sb
+        for sb in to_be_installed
+    }
+
+    for future in as_completed(install_futures):
+        to_be_installed.remove(install_futures[future])
+
+    for future in as_completed(download_futures):
+        download_futures.remove(future)
+
+    for future in as_completed(extraction_futures):
+        extraction_futures.remove(future)
+
+    install_pool.shutdown()
+    download_pool.shutdown()
+    extraction_pool.shutdown()
+
+    install_futures.clear()
+    download_futures.clear()
+    extraction_futures.clear()
 
 
-@dataclasses.dataclass
-class SummonerGoblin:
-    _callback: typing.Callable[[SummonerGoblin], None] | None = None
-    _main_thread_connection: PipeConnection | None = None
+def download_file(
+        url: str,
+        dest_path: pathlib.Path,
+        checksum: str | None = None,
+) -> Future:
+    global download_pool, download_futures
 
-    def report_progress(self, progress: float | None):
-            self._main_thread_connection.send({'progress': progress})
-
-    # TODO: Add to a logger
-    def report_status(self, status: str):
-        self._main_thread_connection.send({'status': status})
-
-
-@dataclasses.dataclass
-class _GoblinConnection:
-    ritual: Ritual | None = None
-    process: SpawnProcess | None = None
-    connection: PipeConnection | None = None
-
-    goblin: SummonerGoblin = dataclasses.field(
-        default_factory=lambda: SummonerGoblin()
+    f = download_pool.submit(
+        _download_task,
+        url=url,
+        dest_path=dest_path,
+        checksum=checksum,
     )
 
-    def release_ritual(self):
-        if self.connection is not None:
-            try:
-                self.connection.close()
-            except OSError:
-                pass
-
-            self.connection = None
-
-        if self.process is not None:
-            if self.process.is_alive():
-                self.process.join(1.0)
-
-            if not self.process.is_alive():
-                self.process.join()
-
-                try:
-                    self.process.close()
-                except (ValueError, OSError):
-                    pass
-
-            self.process = None
-
-        self.ritual = None
-        self.goblin._callback = None
-        self.goblin._main_thread_connection = None
+    download_futures.add(f)
+    return f
 
 
-def _execute_ritual(goblin: SummonerGoblin):
-    # Prevent Ctrl+C from generating worker tracebacks.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+def extract_file(
+        archive: pathlib.Path,
+        file_name: str,
+        dest_path: pathlib.Path,
+) -> Future:
+    global extraction_pool, extraction_futures
 
-    try:
-        goblin._callback(goblin)
-        goblin._main_thread_connection.send({'_state': _RITUAL_STATE.COMPLETED})
+    f = extraction_pool.submit(
+        _extract_task,
+        archive=archive,
+        file_name=file_name,
+        dest_path=dest_path,
+    )
 
-    except BaseException as e:
-        try:
-            goblin._main_thread_connection.send({
-                '_state': _RITUAL_STATE.FAILED,
-                'error': f'{type(e).__name__}: {e}',
-                'traceback': traceback.format_exc(),
-            })
-
-        except (BrokenPipeError, EOFError, OSError):
-            pass
-
-    finally:
-        goblin._main_thread_connection.close()
+    extraction_futures.add(f)
+    return f
 
 
-class SummoningCircle:
-
-    _ctx: SpawnContext
-    _worker_goblins: list[_GoblinConnection]
-
-    _installers: set[Installer]
-    _rituals: dict[Ritual[SummonerGoblin], set[Ritual[SummonerGoblin]]] # Ritual -> Prerequisites
-
-    _aborted: bool
-
-    _progress_bars: dict[Installer, ProgressBar] | None
-    _status_messages: dict[Installer, Text] | None
-
-    def __init__(self, max_workers=multiprocessing.cpu_count()):
-
-        assert max_workers >= 1
-
-        self._ctx = multiprocessing.get_context('spawn')
-        self._worker_goblins = [
-            _GoblinConnection()
-            for _ in range(max_workers)
-        ]
-
-        self._installers = set()
-        self._rituals = dict()
-
-        self._aborted = False
-
-        self._progress_bars = None
-        self._status_messages = None
+def git_clone(
+        url: str,
+        dest_path: pathlib.Path,
+):
+    pass
 
 
-    def submit(self, installer: Installer):
-        # TODO: Assert that either summon or install is implemented.
-        if installer in self._installers \
-        or self._aborted:
-            return
-
-        for dep in installer.build_dependencies:
-            self.submit(dep)
-
-        self._installers.add(installer)
-
-        # Summon rituals never have prerequisites
-        if installer.summon_ritual.callback is not None:
-            self._rituals[installer.summon_ritual] = set()
-
-        if installer.install_ritual.callback is not None:
-            prereqs = set()
-            self._rituals[installer.install_ritual] = prereqs
-
-            if installer.summon_ritual.callback is not None:
-                prereqs.add(installer.summon_ritual)
-
-            for dep in installer.build_dependencies:
-                if dep.install_ritual.callback is not None:
-                    prereqs.add(dep.install_ritual)
-                elif dep.summon_ritual.callback is not None:
-                    prereqs.add(dep.summon_ritual)
-
-        self._start_pending_rituals()
+def cancel():
+    pass
 
 
-    def run(
-        self,
-        update_freq_hz: float = 10.0,
-        quiet: bool = False,
-    ):
-
-        if not quiet:
-            live = self._build_rich_table(update_freq_hz)
-            live.start()
-
-        try:
-            while not self._aborted:
-                
-                if all(
-                    ritual._state in (
-                        _RITUAL_STATE.COMPLETED,
-                        _RITUAL_STATE.FAILED,
-                    ) 
-                    for ritual in self._rituals
-                ):
-                    break
-
-                self._process_connections()
-
-                if not quiet:
-                    self._update_rich_table()
-                
-                time.sleep(1/update_freq_hz)
-
-        except KeyboardInterrupt:
-            signal.signal(signal.SIGINT, signal.SIG_IGN) # Handle this in main pulsar
-            self.abort()
-
-        finally:
-            self.shutdown()
-            if not quiet:
-                live.stop()
-
-
-    def abort(self, timeout=1.0):
-
-        self._aborted = True
-
-        for goblin_conn in self._worker_goblins:
-            process = goblin_conn.process
-
-            if process is not None and process.is_alive():
-                process.terminate()
-                process.join(timeout)
-
-                if process.is_alive():
-                    process.kill()
-                    process.join()
-
-            goblin_conn.release_ritual()
-
-        for installer in self._installers:
-            if installer.abort_ritual.callback is not None:
-                installer.abort_ritual.callback()
-
-
-    def shutdown(self):
-        if not self._aborted and not all(
-            ritual._state in (
-                _RITUAL_STATE.COMPLETED,
-                _RITUAL_STATE.FAILED,
-            ) for ritual in self._rituals
-        ):
-            self.abort()
-
-        else:
-            for goblin_conn in self._worker_goblins:
-                goblin_conn.release_ritual()
-
-
-    def _start_pending_rituals(self):
-        if self._aborted:
-            return
-
-        for goblin_conn in self._worker_goblins:
-
-            if goblin_conn.ritual is not None \
-            and goblin_conn.ritual._state == _RITUAL_STATE.RUNNING:
-                continue
-
-            for ritual, prereqs in self._rituals.items():
-                if ritual._state == _RITUAL_STATE.PENDING \
-                and all([   prereq._state == _RITUAL_STATE.COMPLETED
-                            for prereq in prereqs]): 
-                    break
-            else: 
-                return
+def _download_task(
+        url: str,
+        dest_path: pathlib.Path,
+        checksum: str | None,
+):
+    if dest_path.exists():
+        return
     
-            goblin_conn.ritual = ritual
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = dest_path.with_suffix(dest_path.suffix + '.part')
 
-            parent_conn, child_conn = self._ctx.Pipe(duplex=False)
+    sha256 = hashlib.sha256()
+    downloaded = 0
 
-            goblin_conn.goblin._callback = ritual.callback
-            goblin_conn.goblin._main_thread_connection = child_conn
+    try: 
+        with requests.get(url, stream=True, timeout=(10, 60)) as response:
+            response.raise_for_status()
 
-            goblin_conn.process = self._ctx.Process(
-                target=_execute_ritual,
-                args=[goblin_conn.goblin],
-                name=f"Ritual-", # Name of goblin
-            )
-            goblin_conn.connection = parent_conn
-            ritual._state = _RITUAL_STATE.RUNNING
+            total = int(response.headers.get('Content-Length', 0))
+            start = time.monotonic()
+            last_update = start
 
-            try: 
-                goblin_conn.process.start()
-                child_conn.close()
+            print("TOTAL: ", total)
 
-            except Exception as e:
-                parent_conn.close()
-                child_conn.close()
+            with temp_path.open('wb') as f:
+                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                    if not chunk: continue
 
-                ritual._state = _RITUAL_STATE.FAILED
-                ritual.status = "Failed to start"
-                ritual.error = str(e)
+                    f.write(chunk)
+                    sha256.update(chunk)
+                    downloaded += len(chunk)
 
-                self.abort()
-                return
+                    now = time.monotonic()
 
+                    if now - last_update < UPDATE_INTERVAL_SEC:
+                        continue
 
-    def _process_connections(self):
-        for goblin_conn in self._worker_goblins:
-        
-            ritual = goblin_conn.ritual
+                    speed = downloaded / (now - start)
+                    speed_mbps = speed / (1024 * 1024)
 
-            if ritual is None or ritual._state != _RITUAL_STATE.RUNNING:
-                continue
+                    progress = downloaded / total * 100
 
-            while True:
-                
-                if goblin_conn.connection is None \
-                or goblin_conn.ritual is None:
-                    break
-    
-                ritual = goblin_conn.ritual
-    
-                try:
-                    if not goblin_conn.connection.poll(0):
-                        break
-    
-                    message = goblin_conn.connection.recv()
+                    print(
+                        f"\rDownloaded: {progress:.1f}% "
+                        f"| {speed_mbps} MiB/s",
+                        end='',
+                        flush=True,
+                    )
 
-                except (EOFError, OSError):
-                    goblin_conn.release_ritual()
-                    break
-    
-                if 'progress' in message:
-                    ritual.progress = message['progress']
+                    last_update = now
 
-                if 'status' in message:
-                    ritual.status = message['status']
+        if checksum is not None \
+        and sha256.hexdigest().lower() != checksum.lower():
+            raise ValueError(f"SHA-256 checksum mismatch for {url}")
 
-                if 'error' in message:
-                    ritual.error = message['error']
+        temp_path.replace(dest_path)
 
-                if 'traceback' in message:
-                    ritual.traceback = message['traceback']
-
-                if '_state' in message:
-                    ritual._state = message['_state']
-
-                    if ritual._state == _RITUAL_STATE.COMPLETED:
-                        goblin_conn.release_ritual()
-                        self._start_pending_rituals()
-
-                    elif ritual._state == _RITUAL_STATE.FAILED:
-                        self.abort()
-
-            process = goblin_conn.process
-
-            if process is None \
-            or process.is_alive() \
-            or ritual._state != _RITUAL_STATE.RUNNING:
-                continue
-
-            ritual._state = _RITUAL_STATE.FAILED
-            ritual.status = "Worker exited unexpectedly"
-            ritual.error = f"Worker exited with code {process.exitcode}"
-
-            self.abort()
-            break
+    except:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
-    def _build_rich_table(self, update_freq_hz: float):
-
-        from rich.table import Table
-        from rich.text import Text
-        from rich.progress_bar import ProgressBar
-        from rich.live import Live
-
-        from pulsar.app import stderr_console
-
-        self._progress_bars = dict()
-        self._status_messages = dict()
-
-        table = Table(
-            "Title", "Progress Bar", "Message",
-            show_header=False,
-            show_edge=False,
-            box=None,
+def _extract_task(
+        archive: pathlib.Path,
+        file_name: str,
+        dest_path: pathlib.Path,
+):
+    if zipfile.is_zipfile(archive):
+        return _extract_zip_file(
+            archive=archive,
+            file_name=file_name,
+            dest_path=dest_path,
         )
 
-        for installer in self._installers:
-            title = Text(installer.name)
-            bar = ProgressBar(width=25)
-            status = Text(
-                "PENDING", 
-                style='dim',
-                no_wrap=True,
-                overflow='crop',
-            )
+    if tarfile.is_tarfile(archive):
+        return _extract_tar_file(
+            archive=archive,
+            file_name=file_name,
+            dest_path=dest_path,
+        )
 
-            self._progress_bars[installer] = bar
-            self._status_messages[installer] = status
-
-            table.add_row(title, bar, status)
-
-        return Live(table, refresh_per_second=update_freq_hz, console=stderr_console)
+    raise ValueError(f"Unsupported archive type: {archive}")
 
 
-    def _update_rich_table(self):
+def _extract_zip_file(
+        archive: pathlib.Path,
+        file_name: str,
+        dest_path: pathlib.Path,
+):
+    with zipfile.ZipFile(archive, 'r') as zf:
+        total_size = zf.getinfo(file_name).file_size
+        extracted = 0
 
-        for installer in self._installers:
+        with zf.open(file_name) as source, dest_path.open('wb') as target:
+            while chunk := source.read(EXTRACTION_CHUNCK_SIZE):
+                target.write(chunk)
+                extracted += len(chunk)
 
-            if installer.install_ritual.callback is None \
-            or (installer.summon_ritual.callback is not None \
-            and installer.summon_ritual._state != _RITUAL_STATE.COMPLETED):
-                ritual = installer.summon_ritual
-            else:
-                ritual = installer.install_ritual
+            percent = (extracted / total_size) * 100
+            print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
 
-            progress_bar = self._progress_bars[installer]
-            status_msg = self._status_messages[installer]
 
-            match ritual._state:
-                case _RITUAL_STATE.PENDING:
-                    progress_bar.pulse = False
-                    progress_bar.completed = 0.0
-    
-                    status_msg.plain = "PENDING"
-                case _RITUAL_STATE.RUNNING:
-                    progress_bar.complete_style = 'blue'
-                    progress_bar.finished_style = 'blue'
-                    progress_bar.pulse_style = 'blue'
-                    if ritual.progress is None:
-                        progress_bar.pulse = True
-                    else:
-                        progress_bar.pulse = False
-                        progress_bar.completed = ritual.progress * 100
-    
-                    status_msg.plain = ritual.status
-                case _RITUAL_STATE.COMPLETED:
-                    progress_bar.finished_style = 'green'
-                    progress_bar.pulse = False
-                    progress_bar.completed = 100
-    
-                    status_msg.plain = "COMPLETED"
-                case _RITUAL_STATE.FAILED:
-                    progress_bar.style = 'red'
-                    progress_bar.pulse = False
-    
-                    status_msg.plain = "FAILED"
+def _extract_tar_file(
+        archive: pathlib.Path,
+        file_name: str,
+        dest_path: pathlib.Path,
+):
+    with tarfile.open(archive, 'r:*') as tf: # Just us r:gz for tar.gz files
+        member = tf.getmember(file_name)
+
+        if not member.isfile():
+            raise ValueError(f"{file_name} is not a file in {archive}")
+
+        total_size = member.size
+        extracted = 0
+
+        with tf.extractfile(member) as source, open(dest_path, 'wb') as target:
+            while chunk := source.read(EXTRACTION_CHUNCK_SIZE):
+                target.write(chunk)
+                extracted += len(chunk)
+
+                percent = (extracted / total_size) * 100 if total_size else 100.0
+                print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
+
