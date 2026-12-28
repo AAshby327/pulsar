@@ -44,6 +44,9 @@ def install(
         connections: int = 64,
         quiet: bool = False,
 ):
+
+    # TODO add proper cancel proc
+    
     global to_be_installed
     global install_pool
     global install_futures

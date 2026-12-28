@@ -26,6 +26,15 @@ $XDG_CACHE_HOME     = $PULSAR_CACHE_DIR
 $XDG_DATA_HOME      = $PULSAR_DATA_DIR
 $PATH.append($PULSAR_BIN_DIR)
 
+# Set $SHELL for ratty
+if $PLATFORM == 'win-x86_64':
+    $SHELL = $PULSAR_VENV_DIR / 'Scripts/xonsh.exe'
+else:
+    $SHELL = $PULSAR_VENV_DIR / 'bin/xonsh'
+
+# Move to spell book activate function when implemented
+$ZELLIJ_CONFIG_DIR = $PULSAR_CONFIG_DIR / 'zellij/'
+
 # Xonsh settings
 xontrib load coreutils
 $XONSH_SHOW_TRACEBACK = True

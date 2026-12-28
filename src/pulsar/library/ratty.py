@@ -10,9 +10,7 @@ CHECKSUMS: dict[env.PLATFORM_TYPE, str] = {
 }
 RATTY_CACHE = env.CACHE_DIR / 'ratty/'
 
-from pulsar.library import xonsh
-
-spell_book = SpellBook('ratty', set([xonsh.spell_book]))
+spell_book = SpellBook('ratty')
 
 @spell_book.installer.bind
 def install():
