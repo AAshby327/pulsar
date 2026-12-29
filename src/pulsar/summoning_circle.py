@@ -11,14 +11,14 @@ import zipfile
 
 import requests
 
-from pulsar.console import stderr_console
+from pulsar.cli import stderr_console
 from pulsar.spell_book_class import SpellBook
 
 
 DOWNLOAD_CHUNK_SIZE = 256 * 1024 # 256 KiB
 EXTRACTION_CHUNCK_SIZE = 256 * 1024 # 256 KiB
 UPDATE_INTERVAL_SEC = 0.2
-PROGRESS_BAR_WIDTH = 25
+PROGRESS_BAR_WIDTH = 20
 
 
 as_completed = futures.as_completed

@@ -4,12 +4,10 @@ import pathlib
 import multiprocessing
 
 import typer
+import typer.rich_utils
+from rich.console import Console
 
-from pulsar import env, library
-from pulsar.console import stdout_console, stderr_console
-from pulsar.spell_book_class import SpellBook
-
-library.import_all()
+import pulsar
 
 ASCII_ART = \
 r'''
@@ -21,6 +19,14 @@ r'''
  #+#        #+#    #+# #+#       #+#    #+# #+#     #+# #+#    #+#
 ###         ########  ########## ########  ###     ### ###    ###
 '''
+
+
+stdout_console = Console()
+stderr_console = Console(stderr=True)
+
+# Force typer to use pulsar consoles
+typer.rich_utils._get_rich_console = lambda stderr=False: \
+    stderr_console if stderr else stdout_console
 
 
 def register_typer(app: typer.Typer, name: str | None = None):
@@ -73,9 +79,6 @@ def source(*files: str | pathlib.Path):
     source_alias_fn(list(str(f) for f in files))
 
 
-lock_file = env.ROOT_DIR / 'uv.lock'
-
-
 app = typer.Typer(
     name='pulsar',
     help="Pulsar - Arcane Package Manager",
@@ -87,7 +90,7 @@ app = typer.Typer(
 
 
 @app.callback()
-def main_callback(
+def _main_callback(
     ctx: typer.Context,
     display_banner: bool = typer.Option(True, '--banner/--no-banner', help="Show ASCII banner."),
     show_version: bool = typer.Option(False, '--version', help="Show pulsar version and exit.")
@@ -110,13 +113,14 @@ def main_callback(
 
 @app.command()
 def activate():
-    """Load pulsar modules and register xonsh aliases."""
+    """Load pulsar modules and start xonsh."""
     import importlib
     
     for name, module in list(sys.modules.items()):
         if name.startswith('pulsar'):
             importlib.reload(module)
 
+    from pulsar import library
     library.import_all()
 
     register_typer(app, 'pulsar')
@@ -133,6 +137,11 @@ def install(
     connection_count: int = typer.Option(64, '--connections', help="The number of download connections to use."),
     confirm: bool = typer.Option(False, '--yes', '-y', help="Skip confirmation.")
 ):
+
+    from pulsar import library
+    from pulsar.spell_book_class import SpellBook
+
+    library.import_all()
 
     to_install = set[SpellBook]()
     to_exclude = set[SpellBook]()
@@ -255,107 +264,6 @@ def install(
     )
 
 
-
-
-    # import pulsar.library
-    # import pulsar.summoning_circle
-
-    # pulsar.library.import_all()
-
-    # to_be_installed = dict[str, SpellBook]()
-    # to_be_excluded = dict[str, SpellBook]()
-
-    # already_installed = dict[str, SpellBook]()
-    # included_dependencies = dict[str, SpellBook]()
-    # excluded_dependencies = dict[str, SpellBook]()
-
-    # if exclude is None:
-    #     exclude = []
-
-    # if spell_books is not None:
-    #     for name in spell_books:
-    #         if name not in pulsar.library.book_shelf:
-    #             raise KeyError(f"{name} is not a spell book in the pulsar library")
-
-    #         sb = pulsar.library.book_shelf[name]
-
-    #         if sb.is_installed():
-    #             already_installed[name] = sb
-    #         else:
-    #             to_be_installed[name] = sb
-
-    # for name in exclude:
-    #     if name in to_be_installed:
-    #         stderr_console.print(f"[red][bold]Error:[/bold] Install and exclude {name}... what?[/red]")
-    #         return
-
-    #     sb = pulsar.library.book_shelf[name]
-
-    #     if sb.is_installed():
-    #         already_installed[name] = sb
-    #     else:
-    #         to_be_excluded[name] = sb
-
-    # for sb in list(to_be_installed.values()):
-    #     for dep in sb.dependencies:
-
-    #         if dep.is_installed():
-    #             if dep.name in exclude:
-    #                 already_installed[dep.name] = dep
-    #         elif dep.name in exclude:
-    #             excluded_dependencies[dep.name] = dep
-    #         else:
-    #             included_dependencies[dep.name] = dep
-
-
-    # if len(to_be_installed) == 0:
-    #     stderr_console.print("All packages are already installed.")
-    #     return
-
-    # if not confirm:
-
-    #     stderr_console.print("[bold green]Installing: [/bold green]")
-
-    #     for name in to_be_installed:
-    #         stderr_console.print(f"  {name}")
-
-    #     if len(included_dependencies) > 0:
-    #         stderr_console.print("\n[bold]Including dependencies:[/bold]")
-
-    #         for name in included_dependencies:
-    #             stderr_console.print(f"  {name}")
-
-    #     if len(already_installed) > 0:
-    #         stderr_console.print("\n[bold]Skipping (already installed):[/bold]")
-
-    #         for name in already_installed:
-    #             stderr_console.print(f"  {name}")
-
-    #     if len(excluded_dependencies):
-    #         stderr_console.print("\n[bold yellow]Excluding:[/bold yellow]")
-
-    #         for name in excluded_dependencies:
-    #             stderr_console.print(f"  {name}")
-
-    #         stderr_console.print("[yellow][bold]WARNING:[/bold] " \
-    #         "These books are marked as dependencies of one or more packages to be installed.")
-    #         stderr_console.print(f"[bold yellow]THE INSTALL MAY FAIL[/bold yellow]")
-
-    #     if not typer.confirm("\nProceed?", default=True, err=True):
-    #         stderr_console.print("Canceled.")
-    #         return
-
-    # pulsar.summoning_circle.install(
-    #     spell_books=to_be_installed.values(),
-    #     exclude=to_be_excluded.values(),
-    #     reinstall=reinstall,
-    #     refresh_cache=refresh_cache,
-    #     workers=worker_count,
-    #     connections=connection_count,
-    # )
-
-
-
 @app.command(
     context_settings={
         "allow_extra_args": True, 
@@ -370,8 +278,8 @@ def uv(ctx: typer.Context):
     import subprocess
     subprocess.run(
         [
-            str(env.UV_EXECUTABLE),
-            '--project', str(env.ROOT_DIR),
+            str(pulsar.UV_EXECUTABLE),
+            '--project', str(pulsar.ROOT_DIR),
         ] + ctx.args,
     )
 
@@ -386,7 +294,7 @@ def version() -> str:
 
     import tomllib
 
-    pyproject_path = env.ROOT_DIR / 'pyproject.toml'
+    pyproject_path = pulsar.ROOT_DIR / 'pyproject.toml'
     assert pyproject_path.exists()
 
     with open(pyproject_path, 'rb') as f:
