@@ -2,37 +2,44 @@ import typing
 import time
 import pathlib
 import hashlib
+import threading
+import multiprocessing
+from concurrent import futures
+import contextvars
 import tarfile
 import zipfile
-import multiprocessing
-from concurrent.futures import (
-    ThreadPoolExecutor,
-    ProcessPoolExecutor,
-    as_completed,
-    Future
-)
 
 import requests
 
+from pulsar.console import stderr_console
 from pulsar.spell_book_class import SpellBook
 
 
 DOWNLOAD_CHUNK_SIZE = 256 * 1024 # 256 KiB
 EXTRACTION_CHUNCK_SIZE = 256 * 1024 # 256 KiB
-
 UPDATE_INTERVAL_SEC = 0.2
+PROGRESS_BAR_WIDTH = 25
 
 
-to_be_installed = set[SpellBook]()
+as_completed = futures.as_completed
 
-install_pool: ThreadPoolExecutor = None
-install_futures = dict[Future, SpellBook]()
 
-download_pool: ThreadPoolExecutor = None
-download_futures = set[Future]()
+_to_be_installed = set[SpellBook]()
+_current_spell_book = contextvars.ContextVar[SpellBook]('_current_spell_book')
 
-extraction_pool: ProcessPoolExecutor = None
-extraction_futures = set[Future]()
+_install_pool: futures.ThreadPoolExecutor = None
+_install_futures = dict[futures.Future, SpellBook]()
+
+_thread_pool: futures.ThreadPoolExecutor = None
+_thread_futures = set[futures.Future]()
+
+_process_pool: futures.ProcessPoolExecutor = None
+_process_futures = set[futures.Future]()
+
+_update_queue: multiprocessing.Queue = None
+_spell_book_tasks = dict[SpellBook, list[str]]()
+_task_progress = dict[str]()
+_task_status = dict[str, str]()
 
 
 def install(
@@ -47,66 +54,91 @@ def install(
 
     # TODO add proper cancel proc
     
-    global to_be_installed
-    global install_pool
-    global install_futures
-    global download_pool
-    global download_futures
-    global extraction_pool
-    global extraction_futures
+    global _to_be_installed
+    global _install_pool
+    global _install_futures
+    global _thread_pool
+    global _thread_futures
+    global _process_pool
+    global _process_futures
     
-    to_be_installed = set(spell_books)
+    _to_be_installed = set(spell_books)
 
     for sb in spell_books:
-        to_be_installed.update(sb.dependencies)
+        _to_be_installed.update(sb.dependencies)
 
-    for sb in list(to_be_installed):
+    for sb in list(_to_be_installed):
         if sb.is_installed() \
         or not sb.installer.is_bound():
-            to_be_installed.remove(sb)
+            _to_be_installed.remove(sb)
 
-    install_pool = ThreadPoolExecutor()
-    download_pool = ThreadPoolExecutor(max_workers=connections)
-    extraction_pool = ProcessPoolExecutor(max_workers=workers)
+    _install_pool = futures.ThreadPoolExecutor()
+    _thread_pool = futures.ThreadPoolExecutor(max_workers=connections)
+    _process_pool = futures.ProcessPoolExecutor(max_workers=workers)
 
-    install_futures = {
-        install_pool.submit(sb.installer): sb
-        for sb in to_be_installed
+    if not quiet:
+        live_loop_thread = threading.Thread(
+            target=_rich_live_loop,
+        )
+        live_loop_thread.start()
+
+    _install_futures = {
+        _install_pool.submit(_install_task, sb): sb
+        for sb in _to_be_installed
     }
 
-    for future in as_completed(install_futures):
-        to_be_installed.remove(install_futures[future])
+    for future in futures.as_completed(_install_futures):
+        _to_be_installed.remove(_install_futures[future])
 
-    for future in as_completed(download_futures):
-        download_futures.remove(future)
+    for future in futures.as_completed(_thread_futures):
+        _thread_futures.remove(future)
 
-    for future in as_completed(extraction_futures):
-        extraction_futures.remove(future)
+    for future in futures.as_completed(_process_futures):
+        _process_futures.remove(future)
 
-    install_pool.shutdown()
-    download_pool.shutdown()
-    extraction_pool.shutdown()
+    _install_pool.shutdown()
+    _thread_pool.shutdown()
+    _process_pool.shutdown()
 
-    install_futures.clear()
-    download_futures.clear()
-    extraction_futures.clear()
+    _install_futures.clear()
+    _thread_futures.clear()
+    _process_futures.clear()
+
+    if not quiet:
+        live_loop_thread.join()
 
 
 def download_file(
         url: str,
         dest_path: pathlib.Path,
         checksum: str | None = None,
-) -> Future:
-    global download_pool, download_futures
+) -> futures.Future:
+    global _thread_pool
+    global _thread_futures
+    global _current_spell_book
 
-    f = download_pool.submit(
+    if dest_path.exists():
+        f = futures.Future()
+        f.set_result(None)
+        return f
+
+    task_id = f"Downloading {dest_path.name}"
+
+    _add_task(
+        task_id,
+        _current_spell_book.get(),
+        'blue',
+    )
+
+    f = _thread_pool.submit(
         _download_task,
         url=url,
         dest_path=dest_path,
         checksum=checksum,
+        task_id=task_id,
     )
 
-    download_futures.add(f)
+    _thread_futures.add(f)
     return f
 
 
@@ -114,17 +146,17 @@ def extract_file(
         archive: pathlib.Path,
         file_name: str,
         dest_path: pathlib.Path,
-) -> Future:
-    global extraction_pool, extraction_futures
+) -> futures.Future:
+    global _process_pool, _process_futures
 
-    f = extraction_pool.submit(
+    f = _process_pool.submit(
         _extract_task,
         archive=archive,
         file_name=file_name,
         dest_path=dest_path,
     )
 
-    extraction_futures.add(f)
+    _process_futures.add(f)
     return f
 
 
@@ -139,13 +171,141 @@ def cancel():
     pass
 
 
+def _rich_live_loop():
+
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    from rich.progress_bar import ProgressBar
+    from rich.spinner import Spinner
+
+    global _to_be_installed
+    global _update_queue
+    global _spell_book_tasks
+    global _task_progress
+    global _task_status
+
+    _update_queue = multiprocessing.Queue()
+
+    display = Live(
+        "",
+        console=stderr_console,
+        refresh_per_second=1 / UPDATE_INTERVAL_SEC,
+    )
+    display.start()
+
+    while len(_to_be_installed) > 0:
+        while not _update_queue.empty():
+            task_id, progress, status = _update_queue.get_nowait()
+    
+            if not isinstance(_task_progress[task_id], ProgressBar):
+                assert isinstance(_task_progress[task_id], Spinner)
+                _task_progress[task_id] = ProgressBar(
+                    total=1.0,
+                    width=PROGRESS_BAR_WIDTH,
+                    complete_style=_task_progress[task_id].style,
+                )
+    
+            if progress is None:
+                _task_progress[task_id].pulse = True
+            else:
+                _task_progress[task_id].pulse = False
+                _task_progress[task_id].update(progress)
+    
+            if status is not None:
+                _task_status[task_id] = status
+    
+        table = Table(
+            "Title", "Progress", "Status",
+            box=None,
+            show_header=False,
+        )
+    
+        for spell_book, ids in _spell_book_tasks.items():
+    
+            table.add_row(spell_book.name, "", "")
+    
+            for task_id in ids:
+    
+                table.add_row(
+                    task_id,
+                    _task_progress[task_id],
+                    _task_status[task_id],
+                )
+
+        display.update(
+            table,
+            refresh=True,
+        )
+
+        time.sleep(UPDATE_INTERVAL_SEC)
+
+    display.stop()
+
+    _spell_book_tasks.clear()
+    _task_progress.clear()
+    _task_status.clear()
+
+    _update_queue.close()
+    _update_queue.join_thread()
+
+
+def _add_task(
+        task_id: str,
+        spell_book: SpellBook,
+        style: str | None = None,
+):
+    from rich.spinner import Spinner
+    
+    global _spell_book_tasks
+    global _task_progress
+    global _task_status
+
+    if spell_book not in _spell_book_tasks:
+        _spell_book_tasks[spell_book] = list()
+
+    _spell_book_tasks[spell_book].append(task_id)
+
+    _task_progress[task_id] = Spinner(
+        'dots',
+        style=style,
+    )
+
+    _task_status[task_id] = "Pending..."
+    
+
+def _update_task(
+        task_id: str,
+        progress: float | None,
+        status: str | None = None,
+):
+    if _update_queue is None:
+        return
+
+    _update_queue.put_nowait((
+        task_id, progress, status,
+    ))
+
+
+def _install_task(spell_book: SpellBook):
+    global _current_spell_book
+
+    _current_spell_book.set(spell_book)
+    spell_book.installer()
+    _current_spell_book.set(None)
+
+
 def _download_task(
         url: str,
         dest_path: pathlib.Path,
         checksum: str | None,
+        task_id: str,
 ):
-    if dest_path.exists():
-        return
+    _update_task(
+        task_id,
+        0.0,
+    )
     
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = dest_path.with_suffix(dest_path.suffix + '.part')
@@ -160,8 +320,6 @@ def _download_task(
             total = int(response.headers.get('Content-Length', 0))
             start = time.monotonic()
             last_update = start
-
-            print("TOTAL: ", total)
 
             with temp_path.open('wb') as f:
                 for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
@@ -179,13 +337,10 @@ def _download_task(
                     speed = downloaded / (now - start)
                     speed_mbps = speed / (1024 * 1024)
 
-                    progress = downloaded / total * 100
-
-                    print(
-                        f"\rDownloaded: {progress:.1f}% "
-                        f"| {speed_mbps} MiB/s",
-                        end='',
-                        flush=True,
+                    _update_task(
+                        task_id,
+                        downloaded / total,
+                        f"{speed_mbps} MiB/s",
                     )
 
                     last_update = now
@@ -195,6 +350,12 @@ def _download_task(
             raise ValueError(f"SHA-256 checksum mismatch for {url}")
 
         temp_path.replace(dest_path)
+
+        _update_task(
+            task_id,
+            1.0,
+            "Download complete",
+        )
 
     except:
         temp_path.unlink(missing_ok=True)
@@ -238,7 +399,7 @@ def _extract_zip_file(
                 extracted += len(chunk)
 
             percent = (extracted / total_size) * 100
-            print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
+            # print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
 
 
 def _extract_tar_file(
@@ -261,5 +422,5 @@ def _extract_tar_file(
                 extracted += len(chunk)
 
                 percent = (extracted / total_size) * 100 if total_size else 100.0
-                print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
+                # print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
 
