@@ -259,8 +259,8 @@ def install(
         exclude=to_exclude,
         reinstall=reinstall,
         refresh_cache=refresh_cache,
-        workers=worker_count,
-        connections=connection_count,
+        max_processes=worker_count,
+        max_threads=connection_count,
     )
 
 

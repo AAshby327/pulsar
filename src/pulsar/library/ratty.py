@@ -25,17 +25,17 @@ def install():
 
     archive_path = RATTY_CACHE / file_name
 
-    summoning_circle.download_file(
-        url, archive_path, CHECKSUMS[pulsar.PLATFORM],
-    ).result()
+    summoning_circle.Download(
+        url, archive_path,
+    ).submit().result()
 
     exe_file_name = 'ratty.exe' if pulsar.PLATFORM == 'win-x86_64' else 'ratty'
 
-    summoning_circle.extract_file(
-        archive_path, 
+    summoning_circle.Extraction(
+        archive_path,
         exe_file_name,
         pulsar.BIN_DIR / exe_file_name,
-    ).result()
+    ).submit().result()
 
 @spell_book.is_installed.bind
 def is_installed():

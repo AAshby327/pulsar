@@ -1,45 +1,166 @@
 import typing
+import abc
 import time
-import pathlib
-import hashlib
-import threading
 import multiprocessing
 from concurrent import futures
 import contextvars
-import tarfile
-import zipfile
+import pathlib
 
-import requests
+import zipfile
+import tarfile
 
 from pulsar.cli import stderr_console
 from pulsar.spell_book_class import SpellBook
 
+if typing.TYPE_CHECKING:
+    import multiprocessing.synchronize
 
-DOWNLOAD_CHUNK_SIZE = 256 * 1024 # 256 KiB
-EXTRACTION_CHUNCK_SIZE = 256 * 1024 # 256 KiB
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
+EXTRACTION_CHUNCK_SIZE = 64 * 1024
 UPDATE_INTERVAL_SEC = 0.2
 PROGRESS_BAR_WIDTH = 20
 
 
-as_completed = futures.as_completed
-
-
-_to_be_installed = set[SpellBook]()
-_current_spell_book = contextvars.ContextVar[SpellBook]('_current_spell_book')
-
-_install_pool: futures.ThreadPoolExecutor = None
+_installing = set[SpellBook]()
 _install_futures = dict[futures.Future, SpellBook]()
 
 _thread_pool: futures.ThreadPoolExecutor = None
-_thread_futures = set[futures.Future]()
-
 _process_pool: futures.ProcessPoolExecutor = None
-_process_futures = set[futures.Future]()
 
-_update_queue: multiprocessing.Queue = None
-_spell_book_tasks = dict[SpellBook, list[str]]()
-_task_progress = dict[str]()
-_task_status = dict[str, str]()
+_update_queue: multiprocessing.Queue['Ritual._Data'] = None
+_next_ritual_id = 0
+_rituals = dict[int, 'Ritual']()
+_ritual_data = dict['Ritual', 'Ritual._Data']()
+_ritual_futures = dict['Ritual', futures.Future]()
+
+_current_spell_book = contextvars.ContextVar[SpellBook]('_current_spell_book')
+
+_cancel_event = multiprocessing.Event()
+
+
+class Ritual(abc.ABC):
+
+    name: str
+    spell_book: str
+    style: str
+    multiprocessed: bool
+    
+    submit_time: float | None
+
+
+    class _Data(typing.TypedDict):
+        ritual_id: int
+        progress: typing.NotRequired[float | None]
+        status: typing.NotRequired[str]
+
+
+    class Canceled(Exception):
+        pass
+
+
+    def __init__(
+            self,
+            name: str,
+            style: str,
+            multiprocessed: bool = False,
+    ):
+        global _next_ritual_id
+        global _current_spell_book
+        
+        self.id = _next_ritual_id
+        _next_ritual_id += 1
+
+        self.name = name
+        self.spell_book = _current_spell_book.get().name
+        self.style = style
+        self.multiprocessed = multiprocessed
+
+        self.submit_time = None
+
+
+    def __hash__(self):
+        return self.id
+
+
+    def submit(self):    
+        global _thread_pool
+        global _process_pool
+    
+        global _rituals
+        global _ritual_data
+        global _ritual_futures
+        
+
+        if self in _ritual_futures:
+            raise RuntimeError(f"Ritual '{self.name}' has already been started")
+
+        self.submit_time = time.monotonic()
+
+        _rituals[self.id] = self
+        _ritual_data[self] = Ritual._Data(
+            ritual_id=self.id,
+            progress=None,
+            status="Pending...",
+        )
+
+        if self.multiprocessed:
+            assert _process_pool is not None
+            future = _process_pool.submit(self)
+
+        else:
+            assert _thread_pool is not None
+            future = _thread_pool.submit(self)
+
+        _ritual_futures[self] = future
+        return future
+
+
+    def is_canceled(self) -> bool: 
+        global _cancel_event
+        return _cancel_event.is_set()
+
+
+    def future(self) -> futures.Future:
+        global _ritual_futures
+        return _ritual_futures[self]
+
+
+    def wait(self, timeout: float | None):
+        self.future().result(timeout)
+
+
+    def update_progress(self, progress: float | None):
+        global _update_queue
+        _update_queue.put_nowait(
+            Ritual._Data(
+                ritual_id=self.id,
+                progress=progress,
+            )
+        )
+
+
+    def update_status(self, status: str):
+        global _update_queue
+        _update_queue.put_nowait(
+            Ritual._Data(
+                ritual_id=self.id,
+                status=status,
+            )
+        )
+
+
+    def __call__(self):
+
+        # Send start message
+
+        self.__run__()
+
+        self.update_progress(1.0)
+        self.update_status("Completed")
+
+
+    @abc.abstractmethod
+    def __run__(self): ...
 
 
 def install(
@@ -47,380 +168,382 @@ def install(
         exclude: typing.Iterable[SpellBook] | None = None,
         reinstall: bool = False,
         refresh_cache: bool = False,
-        workers: int = multiprocessing.cpu_count(),
-        connections: int = 64,
+        max_processes: int = multiprocessing.cpu_count(),
+        max_threads: int = 64,
         quiet: bool = False,
 ):
-
-    # TODO add proper cancel proc
-    
-    global _to_be_installed
-    global _install_pool
+    global _installing
     global _install_futures
+
     global _thread_pool
-    global _thread_futures
     global _process_pool
-    global _process_futures
-    
-    _to_be_installed = set(spell_books)
 
-    for sb in spell_books:
-        _to_be_installed.update(sb.dependencies)
-
-    for sb in list(_to_be_installed):
-        if sb.is_installed() \
-        or not sb.installer.is_bound():
-            _to_be_installed.remove(sb)
-
-    _install_pool = futures.ThreadPoolExecutor()
-    _thread_pool = futures.ThreadPoolExecutor(max_workers=connections)
-    _process_pool = futures.ProcessPoolExecutor(max_workers=workers)
-
-    if not quiet:
-        live_loop_thread = threading.Thread(
-            target=_rich_live_loop,
-        )
-        live_loop_thread.start()
-
-    _install_futures = {
-        _install_pool.submit(_install_task, sb): sb
-        for sb in _to_be_installed
-    }
-
-    for future in futures.as_completed(_install_futures):
-        _to_be_installed.remove(_install_futures[future])
-
-    for future in futures.as_completed(_thread_futures):
-        _thread_futures.remove(future)
-
-    for future in futures.as_completed(_process_futures):
-        _process_futures.remove(future)
-
-    _install_pool.shutdown()
-    _thread_pool.shutdown()
-    _process_pool.shutdown()
-
-    _install_futures.clear()
-    _thread_futures.clear()
-    _process_futures.clear()
-
-    if not quiet:
-        live_loop_thread.join()
-
-
-def download_file(
-        url: str,
-        dest_path: pathlib.Path,
-        checksum: str | None = None,
-) -> futures.Future:
-    global _thread_pool
-    global _thread_futures
-    global _current_spell_book
-
-    if dest_path.exists():
-        f = futures.Future()
-        f.set_result(None)
-        return f
-
-    task_id = f"Downloading {dest_path.name}"
-
-    _add_task(
-        task_id,
-        _current_spell_book.get(),
-        'blue',
-    )
-
-    f = _thread_pool.submit(
-        _download_task,
-        url=url,
-        dest_path=dest_path,
-        checksum=checksum,
-        task_id=task_id,
-    )
-
-    _thread_futures.add(f)
-    return f
-
-
-def extract_file(
-        archive: pathlib.Path,
-        file_name: str,
-        dest_path: pathlib.Path,
-) -> futures.Future:
-    global _process_pool, _process_futures
-
-    f = _process_pool.submit(
-        _extract_task,
-        archive=archive,
-        file_name=file_name,
-        dest_path=dest_path,
-    )
-
-    _process_futures.add(f)
-    return f
-
-
-def git_clone(
-        url: str,
-        dest_path: pathlib.Path,
-):
-    pass
-
-
-def cancel():
-    pass
-
-
-def _rich_live_loop():
-
-    from rich.live import Live
-    from rich.panel import Panel
-    from rich.table import Table
-    from rich.text import Text
-    from rich.progress_bar import ProgressBar
-    from rich.spinner import Spinner
-
-    global _to_be_installed
     global _update_queue
-    global _spell_book_tasks
-    global _task_progress
-    global _task_status
+    global _rituals
+    global _ritual_data
+    global _ritual_futures
+    
+    global _cancel_event
 
-    _update_queue = multiprocessing.Queue()
+    if reinstall:
+        uninstall(spell_books)
 
-    display = Live(
-        "",
-        console=stderr_console,
-        refresh_per_second=1 / UPDATE_INTERVAL_SEC,
-    )
-    display.start()
+    _installing = set(spell_books)
 
-    while len(_to_be_installed) > 0:
-        while not _update_queue.empty():
-            task_id, progress, status = _update_queue.get_nowait()
-    
-            if not isinstance(_task_progress[task_id], ProgressBar):
-                assert isinstance(_task_progress[task_id], Spinner)
-                _task_progress[task_id] = ProgressBar(
-                    total=1.0,
-                    width=PROGRESS_BAR_WIDTH,
-                    complete_style=_task_progress[task_id].style,
-                )
-    
-            if progress is None:
-                _task_progress[task_id].pulse = True
-            else:
-                _task_progress[task_id].pulse = False
-                _task_progress[task_id].update(progress)
-    
-            if status is not None:
-                _task_status[task_id] = status
-    
-        table = Table(
-            "Title", "Progress", "Status",
-            box=None,
-            show_header=False,
-        )
-    
-        for spell_book, ids in _spell_book_tasks.items():
-    
-            table.add_row(spell_book.name, "", "")
-    
-            for task_id in ids:
-    
-                table.add_row(
-                    task_id,
-                    _task_progress[task_id],
-                    _task_status[task_id],
-                )
+    # Include dependencies
+    for sb in list(_installing):
+        _installing.update(sb.dependencies)
 
-        display.update(
-            table,
-            refresh=True,
+    excluded = set(exclude) if exclude is not None else set()
+
+    # Remove already installed and excluded
+    # for sb in list(_installing):
+    #     if sb in excluded \
+    #     or sb.is_installed() \
+    #     or not sb.installer.is_bound():
+    #         _installing.remove(sb)
+
+    orb = _PonderingOrb() if not quiet else None
+    traceback = None
+
+    try:
+        _update_queue = multiprocessing.Queue()
+        _cancel_event.clear()
+
+        install_pool = futures.ThreadPoolExecutor()
+        _thread_pool = futures.ThreadPoolExecutor(max_workers=max_threads)
+        _process_pool = futures.ProcessPoolExecutor(
+            max_workers=max_processes,
+            initializer=_init_proc,
+            initargs=(_update_queue, _cancel_event),
         )
 
-        time.sleep(UPDATE_INTERVAL_SEC)
+        _install_futures = {
+            install_pool.submit(_install_spell_book, sb): sb
+            for sb in _installing
+        }
 
-    display.stop()
+        while len(_install_futures) > 0 \
+        and not _cancel_event.is_set():
 
-    _spell_book_tasks.clear()
-    _task_progress.clear()
-    _task_status.clear()
+            for future in list(_install_futures):
+                if future.running():
+                    continue
 
-    _update_queue.close()
-    _update_queue.join_thread()
+                # Raise Exception if failed
+                future.result()
+
+                del _install_futures[future]
+
+            # Process ritual updates
+            while not _update_queue.empty():
+                update = _update_queue.get_nowait()
+                ritual = _rituals[update['ritual_id']]
+                _ritual_data[ritual].update(update)
+
+            if orb is not None:
+                orb.update()
+
+            time.sleep(UPDATE_INTERVAL_SEC)
+            
+    except KeyboardInterrupt:
+        pass
+
+    except Exception:
+        from rich.traceback import Traceback
+        traceback = Traceback()
+
+    finally:
+        _cancel_event.set()
+
+        if orb is not None:
+            orb.stop()
+
+        if traceback is not None:
+            stderr_console.print(traceback)
+
+        t_pool = _thread_pool
+        p_pool = _process_pool
+
+        _thread_pool = None
+        _process_pool = None
+
+        install_pool.shutdown(cancel_futures=True)
+        t_pool.shutdown(cancel_futures=True)
+        p_pool.shutdown(cancel_futures=True)
+
+        _update_queue.close()
+        _update_queue.join_thread()
+        _update_queue = None
+
+        _installing = set()
+        _install_futures.clear()
+
+        _rituals.clear()
+        _ritual_data.clear()
+        _ritual_futures.clear()
+
+        # Call uninstall for books that finished
 
 
-def _add_task(
-        task_id: str,
-        spell_book: SpellBook,
-        style: str | None = None,
+def uninstall(
+        spell_books: typing.Iterable[SpellBook],
 ):
-    from rich.spinner import Spinner
-    
-    global _spell_book_tasks
-    global _task_progress
-    global _task_status
+    for sb in spell_books:
+        if not sb.is_installed() \
+        or not sb.uninstaller.is_bound():
+            continue
 
-    if spell_book not in _spell_book_tasks:
-        _spell_book_tasks[spell_book] = list()
+        sb.uninstaller()
 
-    _spell_book_tasks[spell_book].append(task_id)
 
-    _task_progress[task_id] = Spinner(
-        'dots',
-        style=style,
-    )
-
-    _task_status[task_id] = "Pending..."
-    
-
-def _update_task(
-        task_id: str,
-        progress: float | None,
-        status: str | None = None,
+def _init_proc(
+        queue: multiprocessing.Queue,
+        cancel_event: multiprocessing.synchronize.Event,
 ):
-    if _update_queue is None:
-        return
+    global _update_queue
+    global _cancel_event
 
-    _update_queue.put_nowait((
-        task_id, progress, status,
-    ))
+    _update_queue = queue
+    _cancel_event = cancel_event
 
 
-def _install_task(spell_book: SpellBook):
+def _install_spell_book(spell_book: SpellBook):
     global _current_spell_book
 
     _current_spell_book.set(spell_book)
+
     spell_book.installer()
+
     _current_spell_book.set(None)
 
 
-def _download_task(
-        url: str,
-        dest_path: pathlib.Path,
-        checksum: str | None,
-        task_id: str,
-):
-    _update_task(
-        task_id,
-        0.0,
-    )
+class _PonderingOrb:
+    def __init__(self):
+
+        from rich.live import Live
+        from rich.progress_bar import ProgressBar
+
+        self.live = Live(
+            console=stderr_console,
+            refresh_per_second=1/UPDATE_INTERVAL_SEC,
+        )
+        self.live.start()
+
+        self.ritual_progress_bars = dict[Ritual, ProgressBar]()
+
+
+    def update(self):
+        global _installing
+        global _ritual_data
+
+        from rich.panel import Panel
+        from rich.table import Table
+        from rich.progress_bar import ProgressBar
+
+        book_list = Table("spell_books", box=None, show_header=False, expand=True)
+
+        for sb in _installing:
+
+            rituals = sorted(
+                [r for r in _ritual_data if r.spell_book == sb.name],
+                key=(lambda r: r.submit_time),
+            )
+
+            if len(rituals) == 0:
+                continue
+
+            progress_table = Table(
+                box=None, 
+                show_header=False,
+            )
+            progress_table.add_column(width=15, no_wrap=True, overflow='ellipsis')
+            progress_table.add_column(width=PROGRESS_BAR_WIDTH)
+            progress_table.add_column()
+
+            book_list.add_row(Panel(
+                progress_table,
+                title=sb.name,
+                title_align='left',
+                expand=True,
+            ))
+
+            for ritual in rituals:
+
+                if ritual not in self.ritual_progress_bars:
+                    self.ritual_progress_bars[ritual] = ProgressBar(
+                        total = 1.0,
+                        width=PROGRESS_BAR_WIDTH,
+                        complete_style=ritual.style,
+                    )
+
+                data = _ritual_data[ritual]
+                bar = self.ritual_progress_bars[ritual]
+
+                if data['progress'] is None:
+                    bar.pulse = True
+                else:
+                    bar.pulse = False
+                    bar.completed = data['progress']
+
+                progress_table.add_row(
+                    ritual.name,
+                    bar,
+                    data['status']
+                )
+
+        self.live.update(book_list)
     
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = dest_path.with_suffix(dest_path.suffix + '.part')
 
-    sha256 = hashlib.sha256()
-    downloaded = 0
+    def stop(self):
+        self.live.stop()
 
-    try: 
-        with requests.get(url, stream=True, timeout=(10, 60)) as response:
-            response.raise_for_status()
 
-            total = int(response.headers.get('Content-Length', 0))
-            start = time.monotonic()
-            last_update = start
+class Download(Ritual):
+    def __init__(
+            self,
+            url: str,
+            dest_path: pathlib.Path,
+    ):
+        super().__init__(
+            name=f"Downloading {url}",
+            style='blue',
+            multiprocessed=False,
+        )
 
-            with temp_path.open('wb') as f:
-                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
-                    if not chunk: continue
+        self.url = url
+        self.dest_path = dest_path
 
-                    f.write(chunk)
-                    sha256.update(chunk)
-                    downloaded += len(chunk)
+    def __run__(self):
+
+        import requests
+
+        self.update_progress(0.0)
+
+        self.dest_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.dest_path.with_suffix(self.dest_path.suffix + '.part')
+
+        downloaded = 0
+
+        try:
+            with requests.get(self.url, stream=True, timeout=(10, 60)) as response:
+                response.raise_for_status()
+
+                total = int(response.headers.get('Content-Length', 0))
+                last_update = time.monotonic()
+
+                if total == 0:
+                    self.update_progress(None)
+
+                with temp_path.open('wb') as file:
+                    for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                        
+                        if self.is_canceled():
+                            raise Ritual.Canceled()
+                        
+                        if not chunk: continue
+
+                        file.write(chunk)
+                        downloaded += len(chunk)
+
+                        now = time.monotonic()
+
+                        if now - last_update < UPDATE_INTERVAL_SEC:
+                            continue
+
+                        if total > 0:
+                            self.update_progress(downloaded/total)
+
+                        speed_bps = downloaded / (now - last_update)
+
+                        units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]
+
+                        for unit in reversed(units):
+                            if abs(speed_bps) < 1024:
+                                self.update_status(f"{speed_bps:.2f} {unit}")
+                                break
+                            speed_bps /= 1024
+                        else:
+                            self.update_status(f"{speed_bps:.2f} {units[-1]}")
+
+                        last_update = now
+
+            temp_path.replace(self.dest_path)
+
+        except:
+            temp_path.unlink(missing_ok=True)
+            raise
+
+
+class Extraction(Ritual):
+    def __init__(
+            self,
+            archive: pathlib.Path,
+            file_name: str,
+            dest_path: pathlib.Path,
+    ):
+        super().__init__(
+            name=f"Extracting {file_name}",
+            style='yellow',
+            multiprocessed=True,
+        )
+
+        self.archive = archive
+        self.file_name = file_name
+        self.dest_path = dest_path
+
+
+    def __run__(self):
+        self.update_progress(0.0)
+
+        if zipfile.is_zipfile(self.archive):
+            return self._extract_zip()
+
+        if tarfile.is_tarfile(self.archive):
+            return self._extract_tar()
+
+        raise ValueError(f"Unsupported archive type: {self.archive}")
+
+
+    def _extract_zip(self):
+        with zipfile.ZipFile(self.archive, 'r') as zf:
+            total_size = zf.getinfo(self.file_name).file_size
+            extracted = 0
+
+            last_update = time.monotonic()
+
+            with zf.open(self.file_name) as source, \
+            self.dest_path.open('wb') as target:
+
+                while chunk := source.read(EXTRACTION_CHUNCK_SIZE):
+
+                    if self.is_canceled():
+                        raise Ritual.Canceled()
+
+                    target.write(chunk)
+                    extracted += len(chunk)
 
                     now = time.monotonic()
 
                     if now - last_update < UPDATE_INTERVAL_SEC:
                         continue
 
-                    speed = downloaded / (now - start)
-                    speed_mbps = speed / (1024 * 1024)
+                    self.update_progress(extracted/total_size)
 
-                    _update_task(
-                        task_id,
-                        downloaded / total,
-                        f"{speed_mbps} MiB/s",
-                    )
+                    speed_bps = extracted / (now - last_update)
+
+                    units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]
+
+                    for unit in reversed(units):
+                        if abs(speed_bps) < 1024:
+                            self.update_status(f"{speed_bps:.2f} {unit}")
+                            break
+                        speed_bps /= 1024
+                    else:
+                        self.update_status(f"{speed_bps:.2f} {units[-1]}")
 
                     last_update = now
 
-        if checksum is not None \
-        and sha256.hexdigest().lower() != checksum.lower():
-            raise ValueError(f"SHA-256 checksum mismatch for {url}")
 
-        temp_path.replace(dest_path)
-
-        _update_task(
-            task_id,
-            1.0,
-            "Download complete",
-        )
-
-    except:
-        temp_path.unlink(missing_ok=True)
-        raise
-
-
-def _extract_task(
-        archive: pathlib.Path,
-        file_name: str,
-        dest_path: pathlib.Path,
-):
-    if zipfile.is_zipfile(archive):
-        return _extract_zip_file(
-            archive=archive,
-            file_name=file_name,
-            dest_path=dest_path,
-        )
-
-    if tarfile.is_tarfile(archive):
-        return _extract_tar_file(
-            archive=archive,
-            file_name=file_name,
-            dest_path=dest_path,
-        )
-
-    raise ValueError(f"Unsupported archive type: {archive}")
-
-
-def _extract_zip_file(
-        archive: pathlib.Path,
-        file_name: str,
-        dest_path: pathlib.Path,
-):
-    with zipfile.ZipFile(archive, 'r') as zf:
-        total_size = zf.getinfo(file_name).file_size
-        extracted = 0
-
-        with zf.open(file_name) as source, dest_path.open('wb') as target:
-            while chunk := source.read(EXTRACTION_CHUNCK_SIZE):
-                target.write(chunk)
-                extracted += len(chunk)
-
-            percent = (extracted / total_size) * 100
-            # print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
-
-
-def _extract_tar_file(
-        archive: pathlib.Path,
-        file_name: str,
-        dest_path: pathlib.Path,
-):
-    with tarfile.open(archive, 'r:*') as tf: # Just us r:gz for tar.gz files
-        member = tf.getmember(file_name)
-
-        if not member.isfile():
-            raise ValueError(f"{file_name} is not a file in {archive}")
-
-        total_size = member.size
-        extracted = 0
-
-        with tf.extractfile(member) as source, open(dest_path, 'wb') as target:
-            while chunk := source.read(EXTRACTION_CHUNCK_SIZE):
-                target.write(chunk)
-                extracted += len(chunk)
-
-                percent = (extracted / total_size) * 100 if total_size else 100.0
-                # print(f"\rExtracting: {percent:.1f}% ({extracted}/{total_size} bytes)", end="", flush=True)
-
+    def _extract_tar(self):
+        pass
