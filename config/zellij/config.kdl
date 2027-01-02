@@ -509,3 +509,4 @@ ui {
     }
 }
 keybinds preset="unlock-first" unlock="Ctrl b"
+theme "tokyo-night-dark"
