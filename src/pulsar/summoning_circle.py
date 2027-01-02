@@ -1,3 +1,10 @@
+# TODO:
+# uv group sync phase
+# post install function phase
+# checksum handling (Save checksum to lock file on first download like uv.lock)
+# Make ritual bars disappear when finished
+
+
 import typing
 import abc
 import time
@@ -20,6 +27,8 @@ EXTRACTION_CHUNCK_SIZE = 64 * 1024
 UPDATE_INTERVAL_SEC = 0.2
 PROGRESS_BAR_WIDTH = 20
 
+as_completed = futures.as_completed
+
 
 _installing = set[SpellBook]()
 _install_futures = dict[futures.Future, SpellBook]()
@@ -27,14 +36,13 @@ _install_futures = dict[futures.Future, SpellBook]()
 _thread_pool: futures.ThreadPoolExecutor = None
 _process_pool: futures.ProcessPoolExecutor = None
 
-_update_queue: multiprocessing.Queue['Ritual._Data'] = None
 _next_ritual_id = 0
 _rituals = dict[int, 'Ritual']()
 _ritual_data = dict['Ritual', 'Ritual._Data']()
 _ritual_futures = dict['Ritual', futures.Future]()
-
 _current_spell_book = contextvars.ContextVar[SpellBook]('_current_spell_book')
 
+_update_queue: multiprocessing.Queue['Ritual._Data'] = None
 _cancel_event = multiprocessing.Event()
 
 
@@ -283,7 +291,32 @@ def install(
         _ritual_data.clear()
         _ritual_futures.clear()
 
-        # Call uninstall for books that finished
+        # Call uninstall for books that finished if error
+
+
+def wait_for_install(
+        spell_book: SpellBook | str,
+):
+    global _installing
+    global _install_futures
+
+    from pulsar import library
+
+    if isinstance(spell_book, str):
+        spell_book = library.get(spell_book)
+
+    if spell_book.is_installed():
+        return
+
+    if spell_book not in _installing:
+        raise ValueError(f"{spell_book.name} is not being installed")
+
+    for future, book in _install_futures.items():
+        if book is spell_book:
+            future.result()
+            return
+
+    raise RuntimeError(f"What.")
 
 
 def uninstall(
@@ -496,6 +529,8 @@ class Extraction(Ritual):
     def __run__(self):
         self.update_progress(0.0)
 
+        self.dest_path.parent.mkdir(parents=True, exist_ok=True)
+
         if zipfile.is_zipfile(self.archive):
             return self._extract_zip()
 
@@ -546,4 +581,44 @@ class Extraction(Ritual):
 
 
     def _extract_tar(self):
-        pass
+        with tarfile.open(self.archive, 'r:*') as tf:
+            member = tf.getmember(self.file_name)
+
+            if not member.isfile():
+                raise ValueError(f"{self.file_name} is not a file in {self.archive}")
+
+            total_size = member.size
+            extracted = 0
+
+            last_update = time.monotonic()
+
+            with tf.extractfile(member) as source, \
+            self.dest_path.open('wb') as target:
+                while chunk := source.read(EXTRACTION_CHUNCK_SIZE):
+                    
+                    if self.is_canceled():
+                        raise Ritual.Canceled()
+                    
+                    target.write(chunk)
+                    extracted += len(chunk)
+
+                    now = time.monotonic()
+                    
+                    if now - last_update < UPDATE_INTERVAL_SEC:
+                        continue
+
+                    self.update_progress(extracted/total_size)
+
+                    speed_bps = extracted / (now - last_update)
+
+                    units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]
+
+                    for unit in reversed(units):
+                        if abs(speed_bps) < 1024:
+                            self.update_status(f"{speed_bps:.2f} {unit}")
+                            break
+                        speed_bps /= 1024
+                    else:
+                        self.update_status(f"{speed_bps:.2f} {units[-1]}")
+
+                    last_update = now

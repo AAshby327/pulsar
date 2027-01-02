@@ -1,6 +1,3 @@
-import sys
-import typing
-import pathlib
 import multiprocessing
 
 import typer
@@ -27,56 +24,6 @@ stderr_console = Console(stderr=True)
 # Force typer to use pulsar consoles
 typer.rich_utils._get_rich_console = lambda stderr=False: \
     stderr_console if stderr else stdout_console
-
-
-def register_typer(app: typer.Typer, name: str | None = None):
-    if name is None:
-        name = app.info.name
-
-    def _xonsh_func(args: list[str]):
-
-        from typer import rich_utils
-        from typer._click import exceptions as click_exc
-
-        try:
-            result = app(args=args, prog_name=name, standalone_mode=False)
-        except click_exc.ClickException as e:
-            # Usage errors etc. propagate when standalone_mode=False; format them
-            # like Typer does instead of letting xonsh dump a thread traceback.
-            rich_utils.rich_format_error(e)
-            return e.exit_code
-        except Exception:
-            stderr_console.print_exception(show_locals=True)
-            return 1
-
-        # if result is not None:
-        #     stdout_console.print(result)
-        return result
-
-
-    _xonsh_func.__name__ = name
-    from xonsh.built_ins import XSH
-    XSH.aliases.register(
-        XSH.aliases.unthreadable(       # Make sure function is run on the main thread
-            XSH.aliases.uncapturable(
-                _xonsh_func
-            )
-        )
-    )
-
-
-def unregister_alias(name: str):
-    from xonsh.built_ins import XSH
-    del XSH.aliases[name]
-
-
-def source(*files: str | pathlib.Path):
-    from xonsh.built_ins import XSH
-    if XSH.env is None:
-        raise EnvironmentError("Trying to source outside of a xonsh session")
-
-    from xonsh.aliases import source_alias_fn
-    source_alias_fn(list(str(f) for f in files))
 
 
 app = typer.Typer(
@@ -111,20 +58,12 @@ def _main_callback(
         stderr_console.print("Run [bold][sky]pulsar --help[/bold][/sky] for more information.\n")
 
 
-@app.command()
-def activate():
-    """Load pulsar modules and start xonsh."""
-    import importlib
-    
-    for name, module in list(sys.modules.items()):
-        if name.startswith('pulsar'):
-            importlib.reload(module)
+@app.command('xonsh')
+def launch_xonsh():
+    pulsar.activate()
 
-    from pulsar import library
-    library.import_all()
-
-    register_typer(app, 'pulsar')
-    register_typer(app, 'psr')
+    import xonsh.main
+    xonsh.main.main([])
 
 
 @app.command()
@@ -141,26 +80,24 @@ def install(
     from pulsar import library
     from pulsar.spell_book_class import SpellBook
 
-    library.import_all()
-
     to_install = set[SpellBook]()
     to_exclude = set[SpellBook]()
 
     if spell_books is not None:
         for name in spell_books:
-            if name not in library.book_shelf:
+            if not library.exists(name):
                 stderr_console.print(f"[red][bold]Error:[/bold] {name} not found in library")
                 return 1
 
-            to_install.add(library.book_shelf[name])
+            to_install.add(library.get(name))
 
     if exclude is not None:
         for name in exclude:
-            if name not in library.book_shelf:
+            if not library.exists(name):
                 stderr_console.print(f"[red][bold]Error:[/bold] {name} not found in library")
                 return 1
 
-            sb = library.book_shelf[name]
+            sb = library.get(name)
 
             if sb in to_install:
                 stderr_console.print(f"[red][bold]Error:[/bold] Install and exclude {name}... what?[/red]")

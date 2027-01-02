@@ -1,21 +1,15 @@
-import typing
+from pulsar.spell_book_class import SpellBook
 
-if typing.TYPE_CHECKING:
-    from pulsar.spell_book_class import SpellBook
+# TODO: loop through import all and keep track of errors so its still workable
+import pulsar.library.xonsh
+import pulsar.library.ratty
+import pulsar.library.zellij
 
-book_shelf: dict[str, SpellBook] = dict()
+def exists(name: str) -> bool:
+    return name in SpellBook.registry
 
-def import_all():
+def get(name: str) -> SpellBook:
+    if name not in SpellBook.registry:
+        raise KeyError(f"{name} not in book shelf")
 
-    import pathlib
-    import importlib
-
-    lib_path = pathlib.Path(__file__).parent
-
-    for item in lib_path.iterdir():
-
-        if item.is_file() and item.suffix == '.py':
-            importlib.import_module(f'pulsar.library.{item.stem}')
-
-        if item.is_dir() and (item/'__init__.py').exists():
-            importlib.import_module(f'pulsar.library.{item.name}')
+    return SpellBook.registry[name]

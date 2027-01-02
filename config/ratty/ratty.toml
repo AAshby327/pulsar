@@ -22,17 +22,17 @@ TERM = "xterm-256color"
 [mcp]
 enabled = false
 
-# [font]
+[font]
 # family = "DejaVu Sans Mono"
-# # Explicit font files override `family` (paths relative to this file).
-# # regular = "fonts/IosevkaFixed-Regular.ttf"
-# # bold = "fonts/IosevkaFixed-Bold.ttf"
-# # italic = "fonts/IosevkaFixed-Italic.ttf"
-# # bold_italic = "fonts/IosevkaFixed-BoldItalic.ttf"
-# style = "Regular"
-# size = 12
-# # Row height as a multiple of the font's natural line height.
-# # line_height = 1.0
+# Explicit font files override `family` (paths relative to this file).
+regular = "CaskaydiaCoveNerdFontMono-Regular.ttf"
+bold = "CaskaydiaCoveNerdFontMono-Bold.ttf"
+italic = "CaskaydiaCoveNerdFontMono-Italic.ttf"
+bold_italic = "CaskaydiaCoveNerdFontMono-BoldItalic.ttf"
+style = "Regular"
+size = 12
+# Row height as a multiple of the font's natural line height.
+# line_height = 1.0
 
 [cursor.model]
 path = "CairoSpinyMouse.obj"
